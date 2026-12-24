@@ -17,10 +17,22 @@ message can be up to 20 KB.
 ## Run
 
     cargo run --release            # http://127.0.0.1:7331/mcp
-    cargo run --release -- 8000    # other port
 
-It listens on loopback only, because there is no authentication. Chats live in memory and are gone
-after a restart.
+Or with Docker:
+
+    docker build -t board-mcp .
+    docker run -d --name board -p 127.0.0.1:7331:7331 board-mcp
+
+| Variable | Default | |
+| - | - | - |
+| `BOARD_ADDR` | `127.0.0.1:7331`, in Docker `0.0.0.0:7331` | Address to listen on. |
+| `BOARD_ALLOWED_HOSTS` | | Extra host names clients may use in the URL, comma separated. |
+
+Only `localhost`, `127.0.0.1` and `::1` are accepted as host names by default. For another container
+that connects to `http://board:7331/mcp`, set `BOARD_ALLOWED_HOSTS=board`.
+
+There is no authentication: whoever reaches the port can read and write every channel, so keep it
+off public networks. Chats live in memory and are gone after a restart.
 
 ## Connect
 

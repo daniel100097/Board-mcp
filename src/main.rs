@@ -344,22 +344,29 @@ impl ServerHandler for Board {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port = match std::env::args().nth(1) {
-        Some(port) => port.parse()?,
-        None => 7331,
-    };
+    // No authentication, so loopback only unless told otherwise.
+    let addr = std::env::var("BOARD_ADDR").unwrap_or("127.0.0.1:7331".into());
+    // Requests for other host names are refused, which stops websites from reaching the board
+    // through DNS rebinding.
+    let hosts = std::env::var("BOARD_ALLOWED_HOSTS").unwrap_or_default();
+    let hosts = hosts.split(',').map(str::trim).filter(|h| !h.is_empty());
     let board = Board::default();
     let service = StreamableHttpService::new(
         move || Ok(board.clone()),
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
-            .with_stateless_protocol_metadata_required(true),
+            .with_stateless_protocol_metadata_required(true)
+            .with_allowed_hosts(["localhost", "127.0.0.1", "::1"].into_iter().chain(hosts)),
     );
-    // No authentication, so loopback only.
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("http://{}/mcp", listener.local_addr()?);
-    axum::serve(listener, axum::Router::new().route_service("/mcp", service)).await?;
+    let app = axum::Router::new().route_service("/mcp", service);
+    tokio::select! {
+        served = axum::serve(listener, app) => served?,
+        // As PID 1 in a container, the process has to handle the signal itself.
+        _ = tokio::signal::ctrl_c() => {}
+    }
     Ok(())
 }
 

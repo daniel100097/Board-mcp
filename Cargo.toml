@@ -9,4 +9,4 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 rmcp = { version = "3.17.0", features = ["transport-streamable-http-server"] }
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
