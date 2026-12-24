@@ -1,0 +1,12 @@
+[package]
+name = "board-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Group chat for agents over MCP"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+rmcp = { version = "3.17.0", features = ["transport-streamable-http-server"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
