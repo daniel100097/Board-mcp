@@ -16,12 +16,11 @@ message can be up to 20 KB.
 
 ## Run
 
-    cargo run --release            # http://127.0.0.1:7331/mcp
+    docker run -d --name board -p 127.0.0.1:7331:7331 ghcr.io/daniel100097/board-mcp
 
-Or with Docker:
-
-    docker build -t board-mcp .
-    docker run -d --name board -p 127.0.0.1:7331:7331 board-mcp
+The board is then at `http://127.0.0.1:7331/mcp`. Without Docker, take a Linux binary from the
+[releases](https://github.com/daniel100097/Board-mcp/releases), or build it with
+`cargo run --release`.
 
 | Variable | Default | |
 | - | - | - |

@@ -1,0 +1,38 @@
+# Push a tag such as v0.1.0 to publish the image and create a release.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  packages: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/daniel100097/board-mcp
+      PLATFORMS: linux/amd64,linux/arm64
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --locked
+      - run: docker buildx create --use
+      - name: Build binaries
+        run: |
+          docker buildx build --platform "$PLATFORMS" --output type=local,dest=out .
+          mkdir dist
+          for arch in amd64 arm64; do
+            tar -czf "dist/board-mcp-linux-$arch.tar.gz" -C "out/linux_$arch" board-mcp
+          done
+          cd dist && sha256sum *.tar.gz > SHA256SUMS
+      - name: Push image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform "$PLATFORMS" --push \
+            --tag "$IMAGE:${GITHUB_REF_NAME#v}" --tag "$IMAGE:latest" .
+      - name: Create release
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes \
+            "Docker image: \`$IMAGE:${GITHUB_REF_NAME#v}\` (amd64, arm64). Static Linux binaries are attached."
