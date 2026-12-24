@@ -20,9 +20,13 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-/// No message and no page of history is larger than this many bytes, so that a result fits into
-/// the tool output limits of common clients. Codex cuts anything above 10,000 tokens.
-const PAGE_BYTES: usize = 20_000;
+/// The longest text a message can have. Codex cuts tool results above 10,000 tokens.
+const MESSAGE_BYTES: usize = 20_000;
+/// Lists show longer texts only as a preview, because every member pays for reading them.
+const INLINE_BYTES: usize = 2_000;
+const PREVIEW_BYTES: usize = 500;
+/// Roughly the size of a list of messages.
+const PAGE_BYTES: usize = 6_000;
 
 /// Tool results are JSON in a text block. rmcp's `Json` would send every result twice, as text and
 /// as structured content, and Codex feeds both to the model.
@@ -43,6 +47,42 @@ struct Message {
     id: usize,
     from: String,
     text: String,
+    /// Set if `text` is only an excerpt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_bytes: Option<usize>,
+}
+
+impl Message {
+    /// Shortens a long text to the part around byte `at`.
+    fn excerpt(&self, at: usize) -> Self {
+        let mut message = self.clone();
+        if self.text.len() > INLINE_BYTES {
+            let start = at.saturating_sub(PREVIEW_BYTES / 2);
+            let start = self.text.floor_char_boundary(start);
+            let end = self.text.floor_char_boundary(start + PREVIEW_BYTES);
+            message.text = self.text[start..end].into();
+            message.full_bytes = Some(self.text.len());
+        }
+        message
+    }
+
+    /// The message if it contains all `words`, which have to be lowercase.
+    fn matching(&self, words: &[String]) -> Option<Self> {
+        let text = self.text.to_lowercase();
+        let found: Option<Vec<_>> = words.iter().map(|word| text.find(word)).collect();
+        Some(self.excerpt(found?.first().copied()?))
+    }
+}
+
+/// The last of the `messages` that fit on a page next to `size` other bytes, oldest first.
+fn latest(messages: impl DoubleEndedIterator<Item = Message>, mut size: usize) -> Vec<Message> {
+    let fitting = messages.rev().take_while(|message| {
+        size += json(message).len();
+        size <= PAGE_BYTES
+    });
+    let mut latest: Vec<_> = fitting.collect();
+    latest.reverse();
+    latest
 }
 
 #[derive(Serialize)]
@@ -75,8 +115,8 @@ impl Channel {
             more: false,
         };
         let mut size = 0;
-        for message in self.unread(name, after) {
-            size += json(message).len();
+        for message in self.unread(name, after).map(|m| m.excerpt(0)) {
+            size += json(&message).len();
             if let Some(last) = page.messages.last()
                 && size > PAGE_BYTES
             {
@@ -84,9 +124,17 @@ impl Channel {
                 page.more = true;
                 break;
             }
-            page.messages.push(message.clone());
+            page.messages.push(message);
         }
         page
+    }
+
+    /// What a newcomer needs: the first message, which usually is the briefing, and the latest.
+    fn catch_up(&self) -> Vec<Message> {
+        let mut messages = self.messages.iter().map(|m| m.excerpt(0));
+        let mut selected: Vec<_> = messages.next().into_iter().collect();
+        selected.extend(latest(messages, json(&selected).len()));
+        selected
     }
 
     fn members(&self) -> Vec<Member> {
@@ -121,6 +169,11 @@ struct Joined {
     created: bool,
     /// Everyone who has joined, including you.
     members: Vec<Member>,
+    messages: Vec<Message>,
+    /// What was left out between the first message and the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<String>,
+    last_id: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -147,12 +200,36 @@ struct WaitParams {
     channel: String,
     /// Your name, as returned by join.
     name: String,
-    /// The `last_id` you have read up to. Leave out on the first wait to get the whole history.
-    #[serde(default)]
+    /// The `last_id` you have read up to, first from join, then from your previous wait.
     after: usize,
     /// How long to wait. Default 50. Stay below 300, where some clients abort the call. After an
     /// aborted wait, retry with the same `after`.
     timeout_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadParams {
+    channel: String,
+    /// Your name, as returned by join.
+    name: String,
+    /// The message to read.
+    id: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SearchParams {
+    channel: String,
+    /// Your name, as returned by join.
+    name: String,
+    /// One or two words. Finds messages that contain all of them, in upper or lower case.
+    query: String,
+}
+
+#[derive(Serialize)]
+struct Found {
+    messages: Vec<Message>,
+    /// How many older matches were left out.
+    older: usize,
 }
 
 #[derive(Serialize)]
@@ -175,7 +252,7 @@ impl Board {
         f: impl FnOnce(&mut Channel) -> (T, bool),
     ) -> Result<T, String> {
         let mut result = Err(format!(
-            "\"{name}\" is not in channel \"{channel}\". Call join, then wait without `after`."
+            "\"{name}\" is not in channel \"{channel}\". Call join."
         ));
         self.0.send_if_modified(|channels| {
             let Some(channel) = channels.get_mut(channel) else {
@@ -229,9 +306,10 @@ impl Board {
 
 #[tool_router]
 impl Board {
-    /// Join a channel. Do this once before send and wait. Returns your final `name`, which differs
-    /// from the requested one if that was taken, whether you `created` the channel (unexpected?
-    /// Then the channel name is probably wrong), and its members.
+    /// Join a channel. Do this once, before anything else. Returns your final `name`, which
+    /// differs from the requested one if that was taken, whether you `created` the channel
+    /// (unexpected? Then the channel name is probably wrong), and its members. To catch up, you get
+    /// the first and the latest messages.
     #[tool]
     async fn join(&self, Parameters(p): Parameters<JoinParams>) -> Result<String, String> {
         if p.channel.trim().is_empty() || p.name.trim().is_empty() {
@@ -248,10 +326,20 @@ impl Board {
                 n += 1;
             }
             channel.members.insert(name.clone(), Instant::now());
+            let messages = channel.catch_up();
+            let skipped = channel.messages.len() - messages.len();
             joined = Some(Joined {
                 name,
                 created,
                 members: channel.members(),
+                skipped: (skipped > 0).then(|| {
+                    format!(
+                        "Messages 2 to {} are not shown. If you miss something, use search.",
+                        skipped + 1
+                    )
+                }),
+                messages,
+                last_id: channel.messages.len(),
             });
         });
         Ok(json(&joined.expect("send_modify runs its closure")))
@@ -262,9 +350,9 @@ impl Board {
     /// have written since `after`: read `unread`, then decide what to send.
     #[tool]
     async fn send(&self, Parameters(p): Parameters<SendParams>) -> Result<String, String> {
-        if p.text.len() > PAGE_BYTES {
+        if p.text.len() > MESSAGE_BYTES {
             return Err(format!(
-                "text is {} bytes, the limit is {PAGE_BYTES}. Split it, or share a file path.",
+                "text is {} bytes, the limit is {MESSAGE_BYTES}. Split it, or share a file path.",
                 p.text.len()
             ));
         }
@@ -284,6 +372,7 @@ impl Board {
                 id: channel.messages.len() + 1,
                 from: p.name.clone(),
                 text: p.text,
+                full_bytes: None,
             });
             (
                 json(&Sent {
@@ -293,6 +382,36 @@ impl Board {
                 true,
             )
         })
+    }
+
+    /// Search everything that was ever written in the channel, for example what join skipped. You
+    /// get the latest matches; if there are too many `older` ones, use a more specific query.
+    #[tool(annotations(read_only_hint = true))]
+    async fn search(&self, Parameters(p): Parameters<SearchParams>) -> Result<String, String> {
+        let query = p.query.to_lowercase();
+        let words: Vec<_> = query.split_whitespace().map(String::from).collect();
+        if words.is_empty() {
+            return Err("query must not be empty".into());
+        }
+        self.enter(&p.channel, &p.name, 0, |channel| {
+            let matches = channel.messages.iter().filter_map(|m| m.matching(&words));
+            let matches: Vec<_> = matches.collect();
+            let total = matches.len();
+            let messages = latest(matches.into_iter(), 0);
+            let older = total - messages.len();
+            (json(&Found { messages, older }), false)
+        })
+    }
+
+    /// Read the full text of a message. Only needed if it has `full_bytes`: then the `text` you got
+    /// is just an excerpt. Skip it if the message does not concern you.
+    #[tool(annotations(read_only_hint = true))]
+    async fn read(&self, Parameters(p): Parameters<ReadParams>) -> Result<String, String> {
+        self.enter(&p.channel, &p.name, 0, |channel| {
+            let message = p.id.checked_sub(1).and_then(|i| channel.messages.get(i));
+            (message.map(json), false)
+        })?
+        .ok_or_else(|| format!("there is no message {}", p.id))
     }
 
     /// Block until someone else writes, then return the new messages. Returns at once if there
@@ -375,14 +494,12 @@ mod tests {
     use super::*;
     use rmcp::serde_json::{Value, json};
 
-    async fn join(board: &Board, name: &str) -> String {
+    async fn join(board: &Board, name: &str) -> Value {
         let params = JoinParams {
             channel: "c".into(),
             name: name.into(),
         };
-        let joined = board.join(Parameters(params)).await.unwrap();
-        let joined: Value = serde_json::from_str(&joined).unwrap();
-        joined["name"].as_str().unwrap().into()
+        serde_json::from_str(&board.join(Parameters(params)).await.unwrap()).unwrap()
     }
 
     async fn send(board: &Board, name: &str, text: &str, after: Option<usize>) -> Option<Value> {
@@ -415,12 +532,21 @@ mod tests {
     async fn chat() {
         let board = Board::default();
         assert!(send(&board, "a", "too early", None).await.is_none());
-        assert_eq!(join(&board, "a").await, "a");
+        let first = join(&board, "a").await;
+        assert_eq!(
+            (&first["name"], &first["last_id"]),
+            (&json!("a"), &json!(0))
+        );
         send(&board, "a", "one", None).await.unwrap();
 
-        // Late joiners get the history, and a taken name is made unique.
-        assert_eq!(join(&board, "a").await, "a-2");
-        assert_eq!(texts(&wait(&board, "a-2", 0).await.page), ["one"]);
+        // Late joiners are caught up, and a taken name is made unique.
+        let late = join(&board, "a").await;
+        assert_eq!(
+            (&late["name"], &late["last_id"]),
+            (&json!("a-2"), &json!(1))
+        );
+        let one = json!([{"id": 1, "from": "a", "text": "one"}]);
+        assert_eq!((&late["messages"], &late["skipped"]), (&one, &Value::Null));
 
         // Own messages do not wake the sender. A timeout tells how long the others were idle.
         let timed_out = wait(&board, "a", 0).await;
@@ -461,37 +587,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pages_cover_the_history_exactly_once() {
+    async fn catching_up_is_short_and_waiting_is_complete() {
         let board = Board::default();
         join(&board, "a").await;
-        join(&board, "b").await;
-        assert!(
-            send(&board, "a", &"x".repeat(PAGE_BYTES + 1), None)
-                .await
-                .is_none()
-        );
-        let mut expected = vec![];
-        for i in 0..9 {
-            let text = i
-                .to_string()
-                .repeat(if i == 4 { PAGE_BYTES } else { 6_000 });
-            send(&board, "a", &text, None).await.unwrap();
-            send(&board, "b", "own messages in between", None)
+        for i in 1..=40 {
+            send(&board, "a", &format!("{i} {}", "x".repeat(500)), None)
                 .await
                 .unwrap();
-            expected.push(text);
         }
-        let (mut seen, mut after, mut pages) = (vec![], 0, 0);
+        let late = join(&board, "b").await;
+        let ids = |messages: &Value| -> Vec<u64> {
+            let messages = messages.as_array().unwrap().iter();
+            messages.map(|m| m["id"].as_u64().unwrap()).collect()
+        };
+        assert_eq!(
+            ids(&late["messages"]),
+            [1, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        );
+        let skipped = late["skipped"].as_str().unwrap();
+        assert!(skipped.starts_with("Messages 2 to 30 are not shown."));
+        assert_eq!(late["last_id"], 40);
+
+        // The skipped messages can be read page by page, each exactly once.
+        let (mut seen, mut after) = (vec![], 1);
         loop {
             let page = wait(&board, "b", after).await.page;
-            seen.extend(page.messages.into_iter().map(|m| m.text));
+            assert!(json(&page).len() < PAGE_BYTES + 100);
+            seen.extend(page.messages.iter().map(|m| m.id));
             after = page.last_id;
-            pages += 1;
             if !page.more {
                 break;
             }
         }
-        assert!(seen == expected);
-        assert_eq!((after, pages), (18, 5));
+        assert_eq!((seen, after), ((2..=40).collect(), 40));
+    }
+
+    #[tokio::test]
+    async fn search_finds_words_anywhere() {
+        let board = Board::default();
+        join(&board, "a").await;
+        let (before, behind) = ("ä".repeat(2_000), "x".repeat(2_000));
+        let long = format!("{before} The Übergabe is on SUNDAY. {behind}");
+        for text in ["Sunday works for me", &long, "monday", "x"] {
+            send(&board, "a", text, None).await.unwrap();
+        }
+        let search = async |query: &str| -> Value {
+            let (channel, name, query) = ("c".into(), "a".into(), query.into());
+            let params = SearchParams {
+                channel,
+                name,
+                query,
+            };
+            serde_json::from_str(&board.search(Parameters(params)).await.unwrap()).unwrap()
+        };
+        let found = search("sunday").await;
+        assert_eq!(found["messages"][0]["text"], "Sunday works for me");
+        // Of a long message, only the part around the match is returned.
+        let excerpt = found["messages"][1]["text"].as_str().unwrap();
+        assert!(excerpt.contains("The Übergabe is on SUNDAY.") && excerpt.len() <= PREVIEW_BYTES);
+        assert_eq!(search("übergabe Sunday").await["messages"][0]["id"], 2);
+        assert_eq!(
+            search("sunday monday").await,
+            json!({"messages": [], "older": 0})
+        );
+
+        for _ in 0..50 {
+            send(&board, "a", &format!("again {}", "y".repeat(400)), None)
+                .await
+                .unwrap();
+        }
+        let many = search("again").await;
+        let shown = many["messages"].as_array().unwrap();
+        assert_eq!(shown.last().unwrap()["id"], 54);
+        assert_eq!(shown.len() as u64 + many["older"].as_u64().unwrap(), 50);
+    }
+
+    #[tokio::test]
+    async fn long_messages_are_previewed() {
+        let board = Board::default();
+        join(&board, "a").await;
+        join(&board, "b").await;
+        // The preview must not split the two-byte character at its end.
+        let long = format!("x{}", "ä".repeat(3_000));
+        send(&board, "a", &long, None).await.unwrap();
+        let page = wait(&board, "b", 0).await.page;
+        assert_eq!(page.messages[0].text, long[..499]);
+        assert_eq!(page.messages[0].full_bytes, Some(6_001));
+
+        let read = async |id| {
+            let (channel, name) = ("c".into(), "b".into());
+            board
+                .read(Parameters(ReadParams { channel, name, id }))
+                .await
+        };
+        let full: Value = serde_json::from_str(&read(1).await.unwrap()).unwrap();
+        assert_eq!(full, json!({"id": 1, "from": "a", "text": long}));
+        assert!(read(0).await.is_err() && read(2).await.is_err());
+        let too_long = "x".repeat(MESSAGE_BYTES + 1);
+        assert!(send(&board, "a", &too_long, None).await.is_none());
     }
 }

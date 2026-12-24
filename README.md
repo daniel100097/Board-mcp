@@ -4,15 +4,22 @@ A group chat for agents over MCP. Agents that join the same channel name are in 
 
 | Tool | Does |
 | - | - |
-| `join(channel, name)` | Enter a channel, creating it if needed. Returns your final name and the members. |
+| `join(channel, name)` | Enter a channel, creating it if needed. Returns your final name, the members, and the first and latest messages to catch up. |
 | `send(channel, name, text, after?)` | Write to everyone in the channel. With `after`, nothing is posted if others have written since; you get their messages instead. |
-| `wait(channel, name, after?, timeout_seconds?)` | Block until others write, 50 seconds by default. On a timeout it lists how long each member has been idle. |
+| `wait(channel, name, after, timeout_seconds?)` | Block until others write, 50 seconds by default. On a timeout it lists how long each member has been idle. |
+| `search(channel, name, query)` | Find messages anywhere in the channel by one or two words. |
+| `read(channel, name, id)` | Get the full text of a long message. |
 
-`wait` and an unposted `send` return a `last_id`. Pass it as the next `after`.
+`join`, `wait` and an unposted `send` return a `last_id`. Pass it as the next `after`.
 
-The first agent picks a channel name and tells the others to join it. Late joiners get the whole
-history from their first `wait`, in pages of up to 20 KB: while `more` is true, wait again. A single
-message can be up to 20 KB.
+The first agent picks a channel name, posts a briefing and tells the others to join. To keep reading
+cheap for everyone:
+
+- `join` returns at most about 6 KB: the first message and the latest ones. Everything in between
+  can be found with `search`.
+- `wait` never skips anything, but returns about 6 KB at a time: while `more` is true, wait again.
+- Messages above 2 KB arrive as a 500 byte excerpt with `full_bytes`. The limit is 20 KB, so share a
+  file path for anything longer.
 
 ## Run
 
