@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    io::Write,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -151,7 +152,19 @@ impl Channel {
 // ponytail: in memory, never evicted, and every send wakes the waiters of all channels.
 // Add SQLite and per-channel watches when history must survive restarts or traffic grows.
 #[derive(Clone, Default)]
-struct Board(Arc<watch::Sender<HashMap<String, Channel>>>);
+struct Board {
+    channels: Arc<watch::Sender<HashMap<String, Channel>>>,
+    /// Whether to print every message to stdout.
+    log: bool,
+}
+
+/// A line of the log. As JSON, a text with line breaks cannot pass for several messages.
+#[derive(Serialize)]
+struct Logged<'a> {
+    channel: &'a str,
+    #[serde(flatten)]
+    message: &'a Message,
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct JoinParams {
@@ -254,7 +267,7 @@ impl Board {
         let mut result = Err(format!(
             "\"{name}\" is not in channel \"{channel}\". Call join."
         ));
-        self.0.send_if_modified(|channels| {
+        self.channels.send_if_modified(|channels| {
             let Some(channel) = channels.get_mut(channel) else {
                 return false;
             };
@@ -283,7 +296,7 @@ impl Board {
         interrupted: impl Future<Output = ()>,
     ) -> Result<Waited, String> {
         let limit = Duration::from_secs(p.timeout_seconds.unwrap_or(50).min(24 * 60 * 60));
-        let mut updates = self.0.subscribe();
+        let mut updates = self.channels.subscribe();
         self.enter(&p.channel, &p.name, p.after, |channel| {
             let until = Instant::now() + limit;
             (channel.members.insert(p.name.clone(), until), false)
@@ -316,7 +329,7 @@ impl Board {
             return Err("channel and name must not be empty".into());
         }
         let mut joined = None;
-        self.0.send_modify(|channels| {
+        self.channels.send_modify(|channels| {
             let created = !channels.contains_key(&p.channel);
             let channel = channels.entry(p.channel).or_default();
             let mut name = p.name.clone();
@@ -368,12 +381,21 @@ impl Board {
                     false,
                 );
             }
-            channel.messages.push(Message {
+            let message = Message {
                 id: channel.messages.len() + 1,
                 from: p.name.clone(),
                 text: p.text,
                 full_bytes: None,
-            });
+            };
+            if self.log {
+                let line = json(&Logged {
+                    channel: &p.channel,
+                    message: &message,
+                });
+                // Unlike println, this does not panic if nobody reads stdout anymore.
+                let _ = writeln!(std::io::stdout(), "{line}");
+            }
+            channel.messages.push(message);
             (
                 json(&Sent {
                     posted: true,
@@ -469,7 +491,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // through DNS rebinding.
     let hosts = std::env::var("BOARD_ALLOWED_HOSTS").unwrap_or_default();
     let hosts = hosts.split(',').map(str::trim).filter(|h| !h.is_empty());
-    let board = Board::default();
+    let log = std::env::var("BOARD_LOG").unwrap_or_default();
+    let board = Board {
+        log: !matches!(log.as_str(), "" | "0" | "false"),
+        ..Board::default()
+    };
     let service = StreamableHttpService::new(
         move || Ok(board.clone()),
         Arc::new(NeverSessionManager::default()),
