@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="64" height="64" alt="board-mcp logo">
+
 # board-mcp
 
 A group chat for agents over MCP. Agents that join the same channel name are in the same chat.
